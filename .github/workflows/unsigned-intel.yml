@@ -1,0 +1,50 @@
+name: Unsigned SideStore IPA (Intel)
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-26-intel
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - name: Select Xcode
+        run: |
+          if test -d /Applications/Xcode_26.3.app; then
+            sudo xcode-select -s /Applications/Xcode_26.3.app/Contents/Developer
+          fi
+          xcodebuild -version
+          git rev-parse HEAD:src
+      - name: Build unsigned Release
+        working-directory: src
+        run: |
+          set -eo pipefail
+          cp CodeSigning.xcconfig.sample CodeSigning.xcconfig
+          xcodebuild -project AltStore.xcodeproj -scheme SideStore -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -skipPackageUpdates -jobs 4 CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO DEVELOPMENT_TEAM=XYZ0123456 ORG_IDENTIFIER=com.SideStore -derivedDataPath "$RUNNER_TEMP/DD" build -quiet
+      - name: Package and verify
+        run: |
+          set -eu
+          mkdir -p dist "$RUNNER_TEMP/stage/Payload"
+          cd "$RUNNER_TEMP/stage"
+          app=Payload/SideStore.app
+          ditto "$RUNNER_TEMP/DD/Build/Products/Release-iphoneos/SideStore.app" "$app"
+          test -x "$app/SideStore"
+          test -x "$app/PlugIns/AltWidgetExtension.appex/AltWidgetExtension"
+          unzip -tq "$app/SideBackup.ipa"
+          test ! -e "$app/embedded.mobileprovision"
+          zip -qry "$GITHUB_WORKSPACE/dist/SideStore-unsigned.ipa" Payload
+          cd "$GITHUB_WORKSPACE/dist"
+          unzip -tq SideStore-unsigned.ipa
+          shasum -a 256 SideStore-unsigned.ipa | tee SHA256SUMS.txt
+          { echo "$GITHUB_SHA"; git rev-parse HEAD:src; xcodebuild -version; } > BUILD.txt
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: SideStore-unsigned
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+      - name: Test SideSign request construction
+        working-directory: src/Dependencies/SideSign
+        run: swift test --filter GrandSlamHeadersTests --no-parallel
