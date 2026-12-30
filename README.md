@@ -1,6 +1,8 @@
 # SideStore 0.7.0 • authentication patch review
 
-Unofficial December 30, 2026 snapshot for independent review. No binary is distributed here. The historical IPA contains personal build paths. Its origin has only been partially verified.
+[**Download Beta 1 and read the setup corrections**](https://github.com/AdrianD80/SideStore-Authentication-Fix/releases/tag/v0.7.0-beta.1) · [Report a test result](https://github.com/AdrianD80/SideStore-Authentication-Fix/issues/new)
+
+Unofficial community test build. The release IPA was rebuilt locally and has not been tested on-device. Read the release notes for the known test failure and privacy precautions. The historical IPA checker only applies to the previous private build. Use SHA256SUMS.txt for Beta 1.
 
 ## Review the changes
 
