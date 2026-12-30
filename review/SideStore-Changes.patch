@@ -1,0 +1,77 @@
+diff --git a/SideStore/Core/Anisette/AnisetteConfigManager.swift b/SideStore/Core/Anisette/AnisetteConfigManager.swift
+index 161f608..c483db0 100644
+--- a/SideStore/Core/Anisette/AnisetteConfigManager.swift
++++ b/SideStore/Core/Anisette/AnisetteConfigManager.swift
+@@ -56,6 +56,25 @@ public actor AnisetteConfigManager {
+         set { Keychain.shared.adiPb = newValue }
+     }
+     
++    // Reject inconsistent stored state rather than silently generating a new identity
++    // while reusing an adi.pb provisioned for the previous identity.
++    public func validateStoredProvisioningIdentity() throws {
++        let blobText = anisetteAdiBlob
++        let hasBlob = blobText != nil && !(blobText?.isEmpty ?? true)
++        let id = anisetteIdentifier
++        let validIdentifier = id.flatMap { UUID(uuidString: $0) } != nil ||
++            (id.flatMap { Data(base64Encoded: $0) }?.count == 16)
++        let decodedBlob = blobText.flatMap { Data(base64Encoded: $0) }
++        let validBlob = !hasBlob || (decodedBlob != nil && !(decodedBlob?.isEmpty ?? true))
++
++        // Only categorical diagnostics: never log identifiers or provisioning bytes.
++        debugLog("[Anisette Identity Check] identifier=\(validIdentifier ? "valid" : "missing-or-invalid"), provisioning=\(!hasBlob ? "absent" : validBlob ? "present-valid-base64" : "invalid-base64")")
++        guard !hasBlob || (validIdentifier && validBlob) else {
++            throw NSError(domain: "SideStore.AnisetteIdentity", code: 1,
++                          userInfo: [NSLocalizedDescriptionKey: "Stored Anisette identity or provisioning data is invalid. Existing data has been preserved."])
++        }
++    }
++
+     public func resolveDeviceIdentifier() -> UUID {
+         if let storedId = anisetteIdentifier, !storedId.isEmpty {
+             if let parsed = UUID(uuidString: storedId) {
+diff --git a/SideStore/Core/Anisette/AnisetteProvider.swift b/SideStore/Core/Anisette/AnisetteProvider.swift
+index bd62860..dcbf0d7 100644
+--- a/SideStore/Core/Anisette/AnisetteProvider.swift
++++ b/SideStore/Core/Anisette/AnisetteProvider.swift
+@@ -7,6 +7,7 @@
+ //
+ 
+ import Foundation
++import CryptoKit
+ import SideSign
+ 
+ enum AnisetteProvider {
+@@ -31,6 +32,7 @@ enum AnisetteProvider {
+         let startIndex = servers.firstIndex(where: { $0.absoluteString == lastServer }) ?? 0
+ 
+         let provider = SideSign.AnisetteDataManager.shared
++        try await AnisetteConfigManager.shared.validateStoredProvisioningIdentity()
+         let existingBlob = AnisetteConfigManager.shared.anisetteAdiBlob.flatMap { Data(base64Encoded: $0) }
+         let identifier = await AnisetteConfigManager.shared.resolveDeviceIdentifier()
+         let headers = await AnisetteConfigManager.shared.makeRequestHeaders()
+@@ -63,6 +65,14 @@ enum AnisetteProvider {
+             }
+         )
+ 
++        // Compare derived identity to actual headers; emit status only, never values.
++        let identifierBytes = withUnsafeBytes(of: identifier.uuid) { Data($0) }
++        let expectedLocalUserID = SHA256.hash(data: identifierBytes)
++            .map { String(format: "%02x", $0) }.joined()
++        let deviceIDMatches = anisetteData.deviceID.lowercased() == identifier.uuidString.lowercased()
++        let localUserIDMatches = anisetteData.localUserID.lowercased() == expectedLocalUserID
++        debugLog("[Anisette Identity Check] header-device-id=\(deviceIDMatches ? "match" : "mismatch"), header-local-user-id=\(localUserIDMatches ? "match" : "mismatch")")
++
+         if let freshBlob = newAdiBlob {
+             AnisetteConfigManager.shared.anisetteAdiBlob = freshBlob.base64EncodedString()
+         }
+diff --git a/SideStore/Core/Anisette/OnDeviceAnisetteManager.swift b/SideStore/Core/Anisette/OnDeviceAnisetteManager.swift
+index 03cc650..3919216 100644
+--- a/SideStore/Core/Anisette/OnDeviceAnisetteManager.swift
++++ b/SideStore/Core/Anisette/OnDeviceAnisetteManager.swift
+@@ -46,6 +46,7 @@ public actor OnDeviceAnisetteManager {
+     public func fetchAnisetteData() async throws -> ALTAnisetteData {
+         debugLog("[OnDeviceAnisetteManager] [Fetch] Fetching on-device Anisette headers...")
+ 
++        try await AnisetteConfigManager.shared.validateStoredProvisioningIdentity()
+         let identifierUUID = await AnisetteConfigManager.shared.resolveDeviceIdentifier()
+ 
+         var existingAdiPbData: Data? = nil

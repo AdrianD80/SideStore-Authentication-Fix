@@ -1,0 +1,340 @@
+diff --git a/Sources/Anisette/AnisetteDataManager.swift b/Sources/Anisette/AnisetteDataManager.swift
+index 8c64485..46ed868 100644
+--- a/Sources/Anisette/AnisetteDataManager.swift
++++ b/Sources/Anisette/AnisetteDataManager.swift
+@@ -411,6 +411,13 @@ public final class AnisetteDataManager: @unchecked Sendable {
+         AnisetteHeadersDTO.toDictionary(from: data.toRequestHeaders())
+     }
+ 
++    // Match iLoader: MD-LU is lowercase hex SHA-256 of the raw 16 UUID bytes.
++    // Remote v3 identity must not use AnisetteKit's static default or custom override.
++    public static func remoteV3LocalUserID(for identifier: UUID) -> String {
++        let bytes = withUnsafeBytes(of: identifier.uuid) { Data($0) }
++        return SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
++    }
++
+     public func fetchAnisetteData(
+         mode: AnisetteMode? = nil,
+         identifier: UUID,
+@@ -433,17 +440,29 @@ public final class AnisetteDataManager: @unchecked Sendable {
+             }
+         }
+ 
+-        let clientInfo = headers?.clientInfo ?? Constants.Anisette.defaultClientInfo
++        // Keep Apple's two provisioning requests on the same serial identity as GrandSlam.
++        // AnisetteKit defaults to "0"; that identity is rejected by Apple in many cases.
++        var provisioningHeaders = headers ?? AnisetteRequestHeaders()
++        if case .remote = resolvedMode {
++            provisioningHeaders.serialNumber = "C02000000000"
++            debugLog("[Anisette Provisioning Identity] remote-v3 serial=known-compatible, provisioning-headers=forced")
++        }
++        let clientInfo = provisioningHeaders.clientInfo ?? Constants.Anisette.defaultClientInfo
+         let client = try await getClient(for: resolvedMode, clientInfo: clientInfo)
+ 
+         do {
+             let (rawHeaders, newBlob) = try await client.getAnisetteData(
+                 identifier: identifier,
+                 storage: .memory(existingBlob: existingAdiBlob),
+-                headers: headers
++                headers: provisioningHeaders
+             )
+ 
+-            let anisetteData = try Self.validateAndCreateAnisetteData(from: rawHeaders)
++            var identityConsistentHeaders = rawHeaders
++            if case .remote = resolvedMode {
++                identityConsistentHeaders[Constants.Anisette.Headers.localUserID] = Self.remoteV3LocalUserID(for: identifier)
++                identityConsistentHeaders[Constants.Anisette.Headers.deviceID] = identifier.uuidString.uppercased()
++            }
++            let anisetteData = try Self.validateAndCreateAnisetteData(from: identityConsistentHeaders)
+ 
+             if case .remote(let serverURL) = resolvedMode {
+                 remoteCache = RemoteAnisetteCacheEntry(
+diff --git a/Sources/Anisette/RemoteAnisetteDataProvider.swift b/Sources/Anisette/RemoteAnisetteDataProvider.swift
+index 26c596a..dd9644c 100644
+--- a/Sources/Anisette/RemoteAnisetteDataProvider.swift
++++ b/Sources/Anisette/RemoteAnisetteDataProvider.swift
+@@ -14,6 +14,10 @@ public struct RemoteAnisetteDataProvider: AnisetteDataProvider, Sendable {
+ 
+     public let serverURL: URL
+ 
++    static func encodedV3Identifier(_ identifier: [UInt8]) -> String {
++        Data(identifier).base64EncodedString()
++    }
++
+     private final class ProvisioningSessionManager: @unchecked Sendable {
+         private let lock = NSLock()
+         private var counter: UInt32 = 0
+@@ -56,34 +60,39 @@ public struct RemoteAnisetteDataProvider: AnisetteDataProvider, Sendable {
+         identifier: [UInt8],
+         adiPb: [UInt8]
+     ) async throws -> AnisetteDataResponse {
+-        let cleanIdentifier = identifier.map { String(format: "%02x", $0) }.joined()
++        let cleanIdentifier = Self.encodedV3Identifier(identifier)
+         let baseURL = serverURL.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+ 
+-        // 1. If adiPb is present, attempt v3 /v3/get_headers
++        // A provisioned v3 identity must never silently downgrade to v1 headers.
++        // Doing so can produce apparently valid Anisette data that Apple rejects
++        // at the initial GrandSlam request with an environment mismatch.
+         if !adiPb.isEmpty {
+-            if let v3HeadersURL = URL(string: "\(baseURL)/\(Constants.URLs.v3GetHeaders)") {
+-                var postReq = URLRequest(url: v3HeadersURL)
+-                postReq.timeoutInterval = Constants.Anisette.remoteRequestTimeout
+-                postReq.httpMethod = "POST"
+-                postReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+-                postReq.cachePolicy = .reloadIgnoringLocalCacheData
+-
+-                let payload: [String: String] = [
+-                    "identifier": cleanIdentifier,
+-                    "adi_pb": Data(adiPb).base64EncodedString()
+-                ]
+-                postReq.httpBody = try JSONSerialization.data(withJSONObject: payload)
+-
+-                if let (data, response) = try? await URLSession.shared.data(for: postReq),
+-                   let httpResp = response as? HTTPURLResponse, httpResp.isSuccess,
+-                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: String] {
+-                    if let result = json["result"], result == "GetHeadersError" {
+-                        let msg = json["message"] ?? "GetHeadersError"
+-                        throw AnisetteError.badServerResponse(statusCode: -1, payload: msg)
+-                    }
+-                    return try AnisetteDataResponse(from: json)
+-                }
++            guard let v3HeadersURL = URL(string: "\(baseURL)/\(Constants.URLs.v3GetHeaders)") else {
++                throw AnisetteError.invalidURL
++            }
++            var postReq = URLRequest(url: v3HeadersURL)
++            postReq.timeoutInterval = Constants.Anisette.remoteRequestTimeout
++            postReq.httpMethod = "POST"
++            postReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
++            postReq.cachePolicy = .reloadIgnoringLocalCacheData
++            postReq.httpBody = try JSONSerialization.data(withJSONObject: [
++                "identifier": cleanIdentifier,
++                "adi_pb": Data(adiPb).base64EncodedString()
++            ])
++
++            let (data, response) = try await URLSession.shared.data(for: postReq)
++            let status = (response as? HTTPURLResponse)?.statusCode ?? -1
++            guard (200...299).contains(status) else {
++                throw AnisetteError.badServerResponse(statusCode: status, payload: "v3/get_headers returned HTTP \(status)")
++            }
++            guard let json = try JSONSerialization.jsonObject(with: data) as? [String: String] else {
++                throw AnisetteError.invalidAnisetteData
++            }
++            if json["result"] == "GetHeadersError" {
++                throw AnisetteError.badServerResponse(statusCode: status, payload: json["message"] ?? "GetHeadersError")
+             }
++            debugLog("[Anisette] Using provisioned v3 headers (legacy fallback disabled).")
++            return try AnisetteDataResponse(from: json)
+         }
+ 
+         // 2. Fallback to legacy v1 root GET
+@@ -124,7 +133,7 @@ public struct RemoteAnisetteDataProvider: AnisetteDataProvider, Sendable {
+         let webSocketTask = URLSession.shared.webSocketTask(with: webSocketURL)
+         webSocketTask.resume()
+ 
+-        let cleanIdentifier = identifier.map { String(format: "%02x", $0) }.joined()
++        let cleanIdentifier = Self.encodedV3Identifier(identifier)
+ 
+         do {
+             while true {
+diff --git a/Sources/DeveloperPortal/Authentication.swift b/Sources/DeveloperPortal/Authentication.swift
+index 5ea026a..e0cee38 100644
+--- a/Sources/DeveloperPortal/Authentication.swift
++++ b/Sources/DeveloperPortal/Authentication.swift
+@@ -15,6 +15,39 @@ private enum PushedCodeState {
+ 
+ public extension DeveloperPortal {
+ 
++    // Opt-in iLoader 2.4.8 / isideload 1.0.2 request compatibility.
++    // Disable with UserDefaults.standard.set(false, forKey: "SideSign.iLoaderCompatibilityMode").
++    var iLoaderCompatibilityMode: Bool {
++        UserDefaults.standard.object(forKey: "SideSign.iLoaderCompatibilityMode") as? Bool ?? true
++    }
++
++    func makeClientProvidedData(anisetteData: AnisetteData) -> [String: any Sendable] {
++        if iLoaderCompatibilityMode {
++            // Mirrors isideload 1.0.2 anisette/mod.rs get_client_provided_data().
++            return [
++                "bootstrap": "true", "icscrec": "true", "pbe": "false",
++                "prkgen": "true", "svct": "iCloud", "loc": "en_US",
++                "capp": "Xcode", "X-Mme-Device-Id": anisetteData.deviceID,
++                "X-Apple-I-MD": anisetteData.oneTimePassword,
++                "X-Apple-I-MD-M": anisetteData.machineID,
++                "X-Apple-I-SRL-NO": "C02000000000"
++            ]
++        }
++        return [
++            "bootstrap": true, "icscrec": true, "pbe": false,
++            "prkgen": true, "svct": customHeaders.grandSlam.service,
++            "loc": anisetteData.locale, "X-Apple-Locale": anisetteData.locale,
++            "X-Apple-I-MD": anisetteData.oneTimePassword,
++            "X-Apple-I-MD-M": anisetteData.machineID,
++            "X-Mme-Device-Id": anisetteData.deviceID,
++            "X-Apple-I-MD-LU": anisetteData.localUserID,
++            "X-Apple-I-MD-RINFO": anisetteData.routingInfo,
++            "X-Apple-I-SRL-NO": anisetteData.serialNumber,
++            "X-Apple-I-Client-Time": anisetteData.clientTime,
++            "X-Apple-I-TimeZone": anisetteData.timeZone
++        ]
++    }
++
+     func authenticate(appleID unsanitizedAppleID: String,
+                       password: String,
+                       anisetteData: AnisetteData,
+@@ -27,23 +60,7 @@ public extension DeveloperPortal {
+         debugLog("[SideSign] Starting authenticate...")
+         verboseLog("[SideSign] Authenticating Apple ID: \(sanitizedAppleID)")
+ 
+-        let clientDictionary: [String: any Sendable] = [
+-            "bootstrap": true,
+-            "icscrec": true,
+-            "pbe": false,
+-            "prkgen": true,
+-            "svct": customHeaders.grandSlam.service,
+-            "loc": anisetteData.locale,
+-            "X-Apple-Locale": anisetteData.locale,
+-            "X-Apple-I-MD": anisetteData.oneTimePassword,
+-            "X-Apple-I-MD-M": anisetteData.machineID,
+-            "X-Mme-Device-Id": anisetteData.deviceID,
+-            "X-Apple-I-MD-LU": anisetteData.localUserID,
+-            "X-Apple-I-MD-RINFO": anisetteData.routingInfo,
+-            "X-Apple-I-SRL-NO": anisetteData.serialNumber,
+-            "X-Apple-I-Client-Time": anisetteData.clientTime,
+-            "X-Apple-I-TimeZone": anisetteData.timeZone
+-        ]
++        let clientDictionary = makeClientProvidedData(anisetteData: anisetteData)
+ 
+         guard let srpClient = SRPClient(),
+               let publicKey = srpClient.startAuthentication()
+@@ -320,6 +337,7 @@ public extension DeveloperPortal {
+         var headers: [String: String] = [
+             "Content-Type": "text/x-xml-plist",
+             "X-MMe-Client-Info": anisetteData.clientInfo,
++            "X-Apple-I-SRL-NO": anisetteData.serialNumber,
+             "Accept": "*/*",
+             "User-Agent": h.grandSlam.userAgent,
+             "Connection": "close"
+@@ -330,6 +348,16 @@ public extension DeveloperPortal {
+         if !h.grandSlam.clientAppName.isEmpty {
+             headers["X-Apple-Client-App-Name"] = h.grandSlam.clientAppName
+         }
++        if iLoaderCompatibilityMode {
++            // isideload 1.0.2 auth/grandslam.rs base_headers().
++            headers["Accept"] = "text/x-xml-plist"
++            headers["User-Agent"] = anisetteData.userAgent
++            headers["X-Apple-Client-App-Name"] = "Xcode"
++            headers["X-Apple-I-Client-Bundle-Id"] = "com.apple.dt.Xcode"
++            headers["X-Xcode-Version"] = "27.0 (27A5218g)"
++            headers["X-Apple-App-Info"] = "com.apple.gs.xcode.auth"
++            headers["X-Apple-I-SRL-NO"] = "C02000000000"
++        }
+         headers.forEach { request.setValue($1, forHTTPHeaderField: $0) }
+         return request
+     }
+diff --git a/Tests/SideSignTests/GrandSlamHeadersTests.swift b/Tests/SideSignTests/GrandSlamHeadersTests.swift
+index adecfb6..9ae9b13 100644
+--- a/Tests/SideSignTests/GrandSlamHeadersTests.swift
++++ b/Tests/SideSignTests/GrandSlamHeadersTests.swift
+@@ -2,16 +2,16 @@ import Foundation
+ import Testing
+ @testable import SideSign
+ 
+-@Suite("GrandSlam App Identity Headers Tests")
++@Suite("GrandSlam App Identity Headers Tests", .serialized)
+ struct GrandSlamHeadersTests {
+-    private func sampleAnisetteData() -> AnisetteData {
++    private func sampleAnisetteData(serial: String = "0") -> AnisetteData {
+         AnisetteData(
+             machineID: "test-mid",
+             oneTimePassword: "test-otp",
+             localUserID: "0",
+             routingInfo: "17106176",
+             deviceID: "00000000-0000-0000-0000-000000000000",
+-            serialNumber: "0",
++            serialNumber: serial,
+             clientInfo: "<MacBookPro18,3> <Mac OS X;26.6;25F84> <com.apple.AuthKit/1 (com.apple.akd/1.0)>",
+             userAgent: "AuthKit/1 (Macintosh; OS X 26.6) (com.apple.akd/1.0)",
+             clientTime: "2026-12-26T00:00:00Z",
+@@ -20,6 +20,23 @@ struct GrandSlamHeadersTests {
+         )
+     }
+ 
++    @Test
++    func anisetteV3IdentifierUsesBase64OfSixteenRawBytes() {
++        let bytes = Array(UInt8(0)...UInt8(15))
++        let encoded = RemoteAnisetteDataProvider.encodedV3Identifier(bytes)
++        #expect(encoded == "AAECAwQFBgcICQoLDA0ODw==")
++        #expect(Data(base64Encoded: encoded) == Data(bytes))
++        #expect(encoded != bytes.map { String(format: "%02x", $0) }.joined())
++    }
++
++    @Test
++    func anisetteV3IdentifierPreservesHighBitBytes() {
++        let bytes = Array(UInt8(240)...UInt8(255))
++        let encoded = RemoteAnisetteDataProvider.encodedV3Identifier(bytes)
++        #expect(Data(base64Encoded: encoded) == Data(bytes))
++        #expect(encoded.count == 24)
++    }
++
+     @Test
+     func defaultGrandSlamHeadersIncludeAppIdentity() {
+         let headers = SideSignHeaders()
+@@ -43,8 +60,24 @@ struct GrandSlamHeadersTests {
+         #expect(decoded.clientAppName == Constants.GrandSlam.clientAppName)
+     }
+ 
++    @Test
++    func requestUsesProvidedSerial() throws {
++        UserDefaults.standard.set(false, forKey: "SideSign.iLoaderCompatibilityMode")
++        defer { UserDefaults.standard.removeObject(forKey: "SideSign.iLoaderCompatibilityMode") }
++        let portal = DeveloperPortal()
++        for serial in ["test-serial-A", "test-serial-B", "0"] {
++            let request = try portal.makeAuthenticationRequest(
++                parameters: ["o": "init", "u": "user@example.com"],
++                anisetteData: sampleAnisetteData(serial: serial)
++            )
++            #expect(request.value(forHTTPHeaderField: "X-Apple-I-SRL-NO") == serial)
++        }
++    }
++
+     @Test
+     func authenticationRequestIncludesDefaultAppIdentityHeaders() throws {
++        UserDefaults.standard.set(false, forKey: "SideSign.iLoaderCompatibilityMode")
++        defer { UserDefaults.standard.removeObject(forKey: "SideSign.iLoaderCompatibilityMode") }
+         let portal = DeveloperPortal()
+         let request = try portal.makeAuthenticationRequest(
+             parameters: ["o": "init", "u": "user@example.com"],
+@@ -57,6 +90,8 @@ struct GrandSlamHeadersTests {
+ 
+     @Test
+     func authenticationRequestRespectsCustomAndEmptyAppIdentityHeaders() throws {
++        UserDefaults.standard.set(false, forKey: "SideSign.iLoaderCompatibilityMode")
++        defer { UserDefaults.standard.removeObject(forKey: "SideSign.iLoaderCompatibilityMode") }
+         let customPortal = DeveloperPortal(
+             customHeaders: SideSignHeaders(
+                 grandSlam: .init(clientBundleID: "com.example.App", clientAppName: "ExampleApp")
+@@ -81,4 +116,24 @@ struct GrandSlamHeadersTests {
+         #expect(omittedRequest.value(forHTTPHeaderField: "X-Apple-I-Client-Bundle-Id") == nil)
+         #expect(omittedRequest.value(forHTTPHeaderField: "X-Apple-Client-App-Name") == nil)
+     }
++    @Test
++    func iLoaderCompatibleRequestMatchesRustReference() throws {
++        UserDefaults.standard.set(true, forKey: "SideSign.iLoaderCompatibilityMode")
++        defer { UserDefaults.standard.removeObject(forKey: "SideSign.iLoaderCompatibilityMode") }
++        let portal = DeveloperPortal()
++        let anisette = sampleAnisetteData(serial: "test-serial")
++        let cpd = portal.makeClientProvidedData(anisetteData: anisette)
++        let expected = ["bootstrap": "true", "icscrec": "true", "pbe": "false", "prkgen": "true", "svct": "iCloud", "loc": "en_US", "capp": "Xcode", "X-Mme-Device-Id": anisette.deviceID, "X-Apple-I-MD": anisette.oneTimePassword, "X-Apple-I-MD-M": anisette.machineID]
++        #expect(cpd.count == expected.count)
++        for (key, value) in expected { #expect(cpd[key] as? String == value) }
++        let request = try portal.makeAuthenticationRequest(parameters: ["o": "init", "cpd": cpd], anisetteData: anisette)
++        let headers = ["Accept": "text/x-xml-plist", "X-Apple-Client-App-Name": "Xcode", "X-Apple-I-Client-Bundle-Id": "com.apple.dt.Xcode", "X-Xcode-Version": "27.0 (27A5218g)", "X-Apple-App-Info": "com.apple.gs.xcode.auth", "X-Apple-I-SRL-NO": "C02000000000", "User-Agent": anisette.userAgent]
++        for (key, value) in headers { #expect(request.value(forHTTPHeaderField: key) == value) }
++        let data = try #require(request.httpBody)
++        let plist = try #require(PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any])
++        let body = try #require(plist["Request"] as? [String: Any])
++        let actual = try #require(body["cpd"] as? [String: String])
++        #expect(actual == expected)
++    }
++
+ }

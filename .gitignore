@@ -1,0 +1,14 @@
+*.ipa
+*.p12
+*.mobileprovision
+*.mobiledevicepairing
+*.pem
+*.key
+*.log
+adi.pb
+.DS_Store
+._*
+reconstructed/
+**/CodeSigning.xcconfig
+**/xcuserdata/
+**/build/
